@@ -30,6 +30,10 @@ SpliSync is a genomic language model-driven Python package for correcting splice
 - Suitable for all ONT chemistries and library preparations;
 - Can be run on a GPU in ~15-30 min per sample, or on a CPU in hours.
 
+#### 📏 Limitations
+ - Synthetic datasets: SpliSync uses latent information in the genome sequence to inform prediction. Therefore, it is not suited for measurements on synthetic datasets such as SIRVs and Sequins.
+ - Aligners: SpliSync was tested with Minimap2 alignments only, albeit it may work with other aligners as well.
+
 ### 🚀 <a name="installation"></a> Quick Start / Installation
 1. Clone the repository and enter the project directory.
 ```
