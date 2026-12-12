@@ -1,98 +1,178 @@
 #!/bin/bash
-set -e # Exit immediately if a command exits with a non-zero status
+# SpliSync: predict splice sites from long-read alignments and correct the reads.
+#
+# Usage:
+#   bash run_inference.sh -b reads.bam -r genome.fa [-m model.ckpt] [-p predictions.tsv]
+#                         [-o outdir/prefix] [-w workers] [-t threads]
+#
+#   -b  coordinate-sorted BAM of long-read alignments
+#   -r  reference FASTA used for the alignment (indexed with samtools faidx if needed)
+#   -m  model checkpoint (default: model_weights/cdna_r9.ckpt in the SpliSync directory)
+#   -p  existing SpliSync predictions: skip curation and inference, only correct the reads
+#   -o  output prefix, or an existing directory (default: the BAM path without .bam)
+#   -w  Dask workers for curation (default: 64)
+#   -t  threads for samtools (default: 4)
+#
+# Needs samtools, bedtools, bedToBam, and python with pandas, pysam, torch and
+# pytorch_lightning on the PATH (the splisync conda env). Inference needs a GPU.
+# Set SPLISYNC_DIR if this script is moved out of the SpliSync directory.
+# Output: <prefix>.corrected.bam.final.bam and its index; log: <prefix>.run_inference.log
+set -eo pipefail
+
+usage() {
+    sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'
+    exit "${1:-0}"
+}
+die() {
+    echo "error: $*" >&2
+    exit 1
+}
+
+SPLISYNC_DIR="${SPLISYNC_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+MODEL="$SPLISYNC_DIR/model_weights/cdna_r9.ckpt"
+WORKERS=64
+THREADS=4
+while getopts "b:r:m:p:o:w:t:h" opt; do
+    case "$opt" in
+        b) BAM=$OPTARG ;;
+        r) REF=$OPTARG ;;
+        m) MODEL=$OPTARG ;;
+        p) PRED=$OPTARG ;;
+        o) PREFIX=$OPTARG ;;
+        w) WORKERS=$OPTARG ;;
+        t) THREADS=$OPTARG ;;
+        h) usage 0 ;;
+        *) usage 1 ;;
+    esac
+done
+[ -n "$BAM" ] && [ -n "$REF" ] || usage 1
+PREFIX="${PREFIX:-${BAM%.bam}}"
 
 # ==============================================================================
-# 1. Configuration & Input Variables
+# 1. Check inputs before the long steps
 # ==============================================================================
-# Input parameters
-if [ "$#" -lt 2 ]; then
-    echo "Usage: $0 <input_bam> <ref_fasta>"
-    exit 1
+for f in "$BAM" "$REF"; do
+    [ -s "$f" ] || die "$f not found or empty"
+done
+SCRIPTS="bed12_to_introns.py update_introns.py correct_bed_blocks.py remove_zero_blocks.py transfer_bam_tags.py addXS"
+MODULES="pandas, pysam"
+if [ -n "$PRED" ]; then
+    [ -s "$PRED" ] || die "$PRED not found or empty"
+else
+    [ -s "$MODEL" ] || die "model checkpoint $MODEL not found"
+    SCRIPTS="$SCRIPTS curate_dataset.inference.py run_splisync.py checkpoints"
+    MODULES="$MODULES, torch, pytorch_lightning"
+fi
+for f in $SCRIPTS; do
+    [ -e "$SPLISYNC_DIR/$f" ] || die "$SPLISYNC_DIR/$f not found; set SPLISYNC_DIR to the SpliSync directory"
+done
+for tool in samtools bedtools bedToBam python; do
+    command -v "$tool" > /dev/null || die "$tool not found on the PATH"
+done
+python -c "import $MODULES" 2> /dev/null || die "python needs $MODULES"
+HEADER=$(samtools view -H "$BAM")
+grep -q '^@HD.*SO:coordinate' <<< "$HEADER" || die "$BAM is not coordinate-sorted (run samtools sort)"
+if [ ! -s "$REF.fai" ]; then
+    samtools faidx "$REF" || die "cannot index $REF; run samtools faidx where the FASTA is writable"
 fi
 
-INPUT_BAM="$1"
-REF_FASTA="$2"
+if [ -d "$PREFIX" ] || [[ "$PREFIX" == */ ]]; then
+    PREFIX="${PREFIX%/}/$(basename "${BAM%.bam}")"
+fi
+mkdir -p "$(dirname "$PREFIX")"
 
-# Set SpliSync directory to the script location
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SPLISYNC_DIR="$SCRIPT_DIR"
-MODEL_CKPT="${SPLISYNC_DIR}/model_weights/cdna_r9.ckpt"
+LOG="$PREFIX.run_inference.log"
+exec > >(tee -a "$LOG") 2>&1
+step() { echo "[$(date '+%F %T')] $*"; }
 
-# Prefix for intermediate and output files
-PREFIX="${INPUT_BAM%.bam}"
+step "SpliSync $([ -n "$PRED" ] && echo "correction with existing predictions" || echo "inference and correction")"
+echo "  BAM:         $BAM"
+echo "  reference:   $REF"
+if [ -n "$PRED" ]; then echo "  predictions: $PRED"; else echo "  model:       $MODEL"; fi
+echo "  outputs:     $PREFIX.*"
 
-# Intermediate file definitions
-MERGED_BED="${PREFIX}.bam.merge"
-DATA_DIR="inferencedata_${PREFIX}.bam.merge"
-PREDICTIONS="${DATA_DIR}.predictions.tsv"
-BED12_OUT="${PREFIX}.bed12"
-INTRON_MARKS="${PREFIX}.intron_marks"
-UPDATED_INTRONS="${PREFIX}.updated_${PREDICTIONS}_threshold21"
-CORRECTED_BED="${PREFIX}.corrected.bed"
-CLEAN_BED="${PREFIX}.corrected.cleaned.bed"
-CLEAN_BAM="${PREFIX}.corrected.cleaned.bam"
-
-# ==============================================================================
-# 2. Preprocessing & Data Curation
-# ==============================================================================
-echo "[1/5] Preparing reference and BAM files..."
-samtools faidx "$REF_FASTA"
-samtools index "$INPUT_BAM"
-bedtools merge -i "$INPUT_BAM" > "$MERGED_BED"
-
-echo "[2/5] Curating dataset for inference..."
-python "${SPLISYNC_DIR}/curate_dataset.inference.py" "$INPUT_BAM" "$REF_FASTA"
-
-# ==============================================================================
-# 3. SpliSync Model Inference
-# ==============================================================================
-echo "[3/5] Running SpliSync inference..."
-python "${SPLISYNC_DIR}/run_splisync.py" \
-    --data_dir "$DATA_DIR" \
-    --model_path "$MODEL_CKPT"
+# Later steps pair records one-to-one with the output of bedtools bamtobed, so the
+# reads must be mapped primary alignments only. Curation also writes its features
+# next to this BAM, so it is placed under the output prefix.
+step "checking for unmapped, secondary, supplementary, QC-fail and duplicate records"
+KEPT=$(samtools view -c -F 3844 -@ "$THREADS" "$BAM")
+if [ -e "$BAM.bai" ] || [ -e "${BAM%.bam}.bai" ]; then
+    TOTAL=$(samtools idxstats "$BAM" | awk '{ n += $3 + $4 } END { print n }')
+else
+    TOTAL=$(samtools view -c -@ "$THREADS" "$BAM")
+fi
+[ "$KEPT" -gt 0 ] || die "$BAM has no mapped primary alignments"
+WORK_BAM="$PREFIX.F3844.bam"
+if [ "$(readlink -m "$WORK_BAM")" = "$(readlink -f "$BAM")" ]; then
+    [ "$KEPT" -eq "$TOTAL" ] || die "-o $PREFIX would overwrite the input BAM; choose another output prefix"
+elif [ "$KEPT" -eq "$TOTAL" ]; then
+    rm -f "$WORK_BAM.bai"
+    ln -sf "$(readlink -f "$BAM")" "$WORK_BAM"
+    [ ! -e "$BAM.bai" ] || ln -sf "$(readlink -f "$BAM.bai")" "$WORK_BAM.bai"
+else
+    step "keeping $KEPT of $TOTAL records (samtools view -F 3844) in $WORK_BAM"
+    rm -f "$WORK_BAM.bai"
+    samtools view -b -F 3844 -@ "$THREADS" -o "$WORK_BAM" "$BAM"
+fi
 
 # ==============================================================================
-# 4. BED Block Correction
+# 2. Data curation and SpliSync model inference
 # ==============================================================================
-echo "[4/5] Applying predictions and correcting BED blocks..."
+if [ -z "$PRED" ]; then
+    [ -e "$WORK_BAM.bai" ] || samtools index "$WORK_BAM"
 
-# Convert BAM to BED12
-bedtools bamtobed -i "$INPUT_BAM" -bed12 > "$BED12_OUT"
+    step "bedtools merge"
+    bedtools merge -i "$WORK_BAM" > "$WORK_BAM.merge"
 
-# Extract introns and apply model predictions
-# Output format:
-# index  chrom  coord  is_intron_end  strand
-python "${SPLISYNC_DIR}/bed12_to_introns.py" "$BED12_OUT" > "$INTRON_MARKS"
+    step "curate_dataset.inference.py"
+    python "$SPLISYNC_DIR/curate_dataset.inference.py" "$WORK_BAM" "$REF" "$WORKERS"
 
-# Update intron start / end coordinates using positions predicted by SpliSync
-python "${SPLISYNC_DIR}/update_introns.py" "$INTRON_MARKS" "$PREDICTIONS" -o "$UPDATED_INTRONS"
-
-# Correct the BED12 blocks based on updated splice sites
-python "${SPLISYNC_DIR}/correct_bed_blocks.py" "$BED12_OUT" "$UPDATED_INTRONS" -o "$CORRECTED_BED"
-
-# Clean up zero-length blocks
-# Output: cleaned.bed, filtered_indices
-python "${SPLISYNC_DIR}/remove_zero_blocks.py" "$CORRECTED_BED" 
+    # run_splisync.py loads the pretrained HyenaDNA files from ./checkpoints.
+    DATA_DIR="$(dirname "$WORK_BAM")/inferencedata_$(basename "$WORK_BAM").merge"
+    ABS_DATA_DIR=$(readlink -f "$DATA_DIR")
+    ABS_MODEL=$(readlink -f "$MODEL")
+    step "run_splisync.py"
+    (cd "$SPLISYNC_DIR" && python run_splisync.py --data_dir "$ABS_DATA_DIR" --model_path "$ABS_MODEL")
+    PRED="$DATA_DIR.predictions.tsv"
+    [ -s "$PRED" ] || die "inference did not write $PRED"
+fi
 
 # ==============================================================================
-# 5. BAM Reconstruction & Tag Transfer
+# 3. BED block correction
 # ==============================================================================
-echo "[5/5] Reconstructing corrected BAM file..."
+step "bedtools bamtobed"
+bedtools bamtobed -i "$WORK_BAM" -bed12 > "$PREFIX.bed12"
 
-# Extract FASTA sequences in the background 
-bedtools getfasta -fi "$REF_FASTA" -bed "$CLEAN_BED" -split -bedOut > "${CLEAN_BED}.getfasta" &
+step "bed12_to_introns.py"
+python "$SPLISYNC_DIR/bed12_to_introns.py" "$PREFIX.bed12" > "$PREFIX.intron_marks"
 
-# Convert corrected BED12 back to BAM
-bedToBam -i "$CLEAN_BED" -g "${REF_FASTA}.fai" -bed12 > "$CLEAN_BAM"
-samtools index "$CLEAN_BAM"
+step "update_introns.py"
+python "$SPLISYNC_DIR/update_introns.py" "$PREFIX.intron_marks" "$PRED" \
+    --bed "$PREFIX.bed12" -o "$PREFIX.updated_introns.threshold21"
 
-# Add XS tags for splicing analysis
-samtools view -h "$CLEAN_BAM" | "${SPLISYNC_DIR}/addXS" "$REF_FASTA" > "${CLEAN_BAM}.addxs"
+step "correct_bed_blocks.py"
+python "$SPLISYNC_DIR/correct_bed_blocks.py" "$PREFIX.bed12" "$PREFIX.updated_introns.threshold21"
 
-# Wait for background processes (e.g., getfasta) to finish
-wait
+step "remove_zero_blocks.py"
+python "$SPLISYNC_DIR/remove_zero_blocks.py" "$PREFIX.bed12.corrected"
 
-# Transfer original BAM tags to the newly corrected BAM
-python "${SPLISYNC_DIR}/transfer_bam_tags.py" "$INPUT_BAM" "$CLEAN_BAM" "${CORRECTED_BED}.filtered_indices" "${CLEAN_BED}.getfasta" "${CLEAN_BAM}.addxs"
+# ==============================================================================
+# 4. BAM reconstruction & tag transfer
+# ==============================================================================
+step "bedtools getfasta, bedToBam, addXS"
+bedtools getfasta -fi "$REF" -bed "$PREFIX.bed12.corrected.rm0block" -split -bedOut \
+    > "$PREFIX.bed12.corrected.rm0block.getfasta" &
+GETFASTA_PID=$!
+bedToBam -i "$PREFIX.bed12.corrected.rm0block" -g "$REF.fai" -bed12 > "$PREFIX.corrected.bam"
+samtools index "$PREFIX.corrected.bam"
+samtools view -h "$PREFIX.corrected.bam" | "$SPLISYNC_DIR/addXS" "$REF" > "$PREFIX.corrected.bam.addxs"
+wait "$GETFASTA_PID"
 
-echo "Workflow complete! Corrected BAM: ${CLEAN_BAM%.*}.withtags.bam"
+step "transfer_bam_tags.py"
+python "$SPLISYNC_DIR/transfer_bam_tags.py" "$WORK_BAM" "$PREFIX.corrected.bam" \
+    "$PREFIX.bed12.corrected.filtered_indices" "$PREFIX.bed12.corrected.rm0block.getfasta" \
+    "$PREFIX.corrected.bam.addxs"
+samtools index "$PREFIX.corrected.bam.final.bam"
+
+DROPPED=$(wc -l < "$PREFIX.bed12.corrected.filtered_indices")
+step "done: $PREFIX.corrected.bam.final.bam ($((KEPT - DROPPED)) of $KEPT reads kept)"

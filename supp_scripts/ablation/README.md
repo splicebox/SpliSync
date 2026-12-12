@@ -56,7 +56,7 @@ OUTPUT_ROOT/<ablation>/
 
 The random-initialized HyenaDNA model has the same architecture as the full
 SpliSync model and can be used directly with the repository's
-`run_inference.sh` by setting `MODEL_CKPT` to the random-Hyena checkpoint.
+`run_inference.sh` by passing the random-Hyena checkpoint with `-m`.
 
 For the alignment-only, sequence-only, and one-hot CNN architectures, run
 inference on an already curated feature directory with:
@@ -76,12 +76,3 @@ specified explicitly:
 --ablation sequence_only
 --ablation onehot_cnn
 ```
-
-## Common prediction post-processing
-
-The full model and all ablation models use the same prediction
-post-processing. Calls with both alignment features equal to zero at the
-predicted coordinate are removed, as are calls without aligned-read coverage
-within the 16-bp vicinity. No nearby-call merging or additional local
-spliced-read-support filter is applied.
-

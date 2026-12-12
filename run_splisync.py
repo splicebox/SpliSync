@@ -1248,6 +1248,19 @@ from sklearn.metrics import (accuracy_score, f1_score, precision_score,
                              confusion_matrix)
 
 
+def _refskip_window_invalid_mask(pileup_embed_all, batch_index, pos_index, splice_window_bp):
+    """True where max refskip (pileup channel 1) in ±splice_window_bp is zero."""
+    invalid = np.zeros(len(batch_index), dtype=bool)
+    seq_len = pileup_embed_all.shape[1]
+    for i in range(len(batch_index)):
+        pileup_idx = pos_index[i] - 1
+        lo = max(0, pileup_idx - splice_window_bp)
+        hi = min(seq_len, pileup_idx + splice_window_bp + 1)
+        if pileup_embed_all[batch_index[i], lo:hi, 1].max() == 0:
+            invalid[i] = True
+    return invalid
+
+
 # ----------------------------------------------------------------------
 #  The evaluate() function 
 # ----------------------------------------------------------------------
@@ -1269,6 +1282,7 @@ def evaluate(model, loader, criterion, device, stage, csv_path=None, return_rows
     total_tn = total_fp = total_fn = total_tp = 0
 
     flanking_bp = 16
+    splice_window_bp = 3  # require refskip > 0 in ±N bp after zero-support filter
 
     rows_written = 0
     csv_file = None
@@ -1424,6 +1438,22 @@ def evaluate(model, loader, criterion, device, stage, csv_path=None, return_rows
                 # Recompute positive calls after zero-support filtering.
                 pos_batch_indices, pos_indices = np.where(predictions_all >= 0.5)
 
+                # 2) Require local splice evidence: max(refskip) > 0 in ±splice_window_bp
+                if splice_window_bp > 0 and pos_batch_indices.size > 0:
+                    t_filter_start = time.perf_counter()
+                    refskip_invalid = _refskip_window_invalid_mask(
+                        pileup_embed_all,
+                        pos_batch_indices,
+                        pos_indices,
+                        splice_window_bp,
+                    )
+                    predictions_all[
+                        pos_batch_indices[refskip_invalid],
+                        pos_indices[refskip_invalid],
+                    ] = 0
+                    pos_batch_indices, pos_indices = np.where(predictions_all >= 0.5)
+                    t_filter += time.perf_counter() - t_filter_start
+
                 if stage == 'test':
                     t_write_start = time.perf_counter()
                     target_ids_all = np.concatenate(target_ids_batches, axis=0)
@@ -1465,24 +1495,20 @@ def evaluate(model, loader, criterion, device, stage, csv_path=None, return_rows
                         is_ag = has_left & (left0 == 7) & (left1 == 9)
                         is_gt = has_right & (right0 == 9) & (right1 == 10)
 
+                        # A position matching both an intron-end motif (AC/AG ending at it)
+                        # and an intron-start motif (CT/GT starting at it) stays unlabelled (-1).
+                        end_motif = is_ac | is_ag
+                        start_motif = is_ct | is_gt
+                        only_end = end_motif & ~start_motif
+                        only_start = start_motif & ~end_motif
                         if_end = np.full(n_hits, -1, dtype=int)
                         strand = np.full(n_hits, -1, dtype=object)
-                        unset = if_end == -1
-                        apply_ac = unset & is_ac
-                        if_end[apply_ac] = 1
-                        strand[apply_ac] = '-'
-                        unset = if_end == -1
-                        apply_ct = unset & is_ct
-                        if_end[apply_ct] = 0
-                        strand[apply_ct] = '-'
-                        unset = if_end == -1
-                        apply_ag = unset & is_ag
-                        if_end[apply_ag] = 1
-                        strand[apply_ag] = '+'
-                        unset = if_end == -1
-                        apply_gt = unset & is_gt
-                        if_end[apply_gt] = 0
-                        strand[apply_gt] = '+'
+                        if_end[only_end] = 1
+                        strand[only_end & is_ac] = '-'
+                        strand[only_end & is_ag] = '+'
+                        if_end[only_start] = 0
+                        strand[only_start & is_ct] = '-'
+                        strand[only_start & is_gt] = '+'
 
                         target_ids = target_ids_all[batch_index]
                         start_pos = start_pos_all[batch_index]
@@ -2047,7 +2073,7 @@ def cli_main():
         trainer = pl.Trainer(**trainer_kwargs)
         trainer.fit(lit_model, datamodule=dm)
     elif args.model_path and args.stage=='test':
-        trainer = pl.Trainer(**trainer_kwargs, limit_test_batches=0.01)
+        trainer = pl.Trainer(**trainer_kwargs)
         trainer.test(lit_model, datamodule=dm, ckpt_path=args.model_path)
     else:
         #  continue a ckpt
